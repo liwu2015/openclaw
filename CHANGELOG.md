@@ -7,11 +7,13 @@ Docs: https://docs.openclaw.ai
 ### Changes
 
 - Tools/Brave web search: add `goggles` parameter so `web_search` can apply [Brave Goggles](https://search.brave.com/help/goggles) custom filtering and ranking rules (inline or hosted URL) in both web and llm-context modes.
+
 ### Breaking
 
 ### Fixes
 
 - macOS/LaunchAgent install: tighten LaunchAgent directory and plist permissions during install so launchd bootstrap does not fail when the target home path or generated plist inherited group/world-writable modes.
+- Docker/runtime image: prune dev dependencies, strip build-only dist metadata for smaller Docker images. (#40307) Thanks @vincentkoc.
 
 ## 2026.3.8
 
