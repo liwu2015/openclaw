@@ -25,6 +25,8 @@ export type BackupCreateOptions = {
   verify?: boolean;
   json?: boolean;
   nowMs?: number;
+  exclude?: string[];
+  excludeFile?: string;
 };
 
 type BackupManifestAsset = {
@@ -43,6 +45,7 @@ type BackupManifest = {
   options: {
     includeWorkspace: boolean;
     onlyConfig?: boolean;
+    excludePatterns?: string[];
   };
   paths: {
     stateDir: string;
@@ -67,6 +70,7 @@ export type BackupCreateResult = {
   includeWorkspace: boolean;
   onlyConfig: boolean;
   verified: boolean;
+  excludePatterns?: string[];
   assets: BackupAsset[];
   skipped: Array<{
     kind: string;
@@ -194,6 +198,7 @@ function buildManifest(params: {
   archiveRoot: string;
   includeWorkspace: boolean;
   onlyConfig: boolean;
+  excludePatterns?: string[];
   assets: BackupAsset[];
   skipped: BackupCreateResult["skipped"];
   stateDir: string;
@@ -211,6 +216,7 @@ function buildManifest(params: {
     options: {
       includeWorkspace: params.includeWorkspace,
       onlyConfig: params.onlyConfig,
+      excludePatterns: params.excludePatterns,
     },
     paths: {
       stateDir: params.stateDir,
@@ -271,6 +277,92 @@ function remapArchiveEntryPath(params: {
   return buildBackupArchivePath(params.archiveRoot, normalizedEntry);
 }
 
+function matchesExcludePattern(filePath: string, pattern: string): boolean {
+  // Simple glob matching for common patterns
+  const normalizedPath = filePath.replace(/\\/g, "/");
+  
+  // Handle wildcards (both * and ? work independently now)
+  if (pattern.includes("*") || pattern.includes("?")) {
+    // Escape regex special characters except * and ?
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp("^" + escaped.replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+    return regex.test(normalizedPath) || regex.test(path.basename(normalizedPath));
+  }
+  
+  // Handle directory patterns (ending with /)
+  if (pattern.endsWith("/")) {
+    const dirPattern = pattern.slice(0, -1);
+    return normalizedPath.includes(dirPattern + "/") || normalizedPath.includes(dirPattern + "\\");
+  }
+  
+  // Exact match or basename match (not substring to avoid false positives)
+  return normalizedPath === pattern || path.basename(normalizedPath) === pattern;
+}
+
+function filterExcludedAssets(assets: BackupAsset[], excludePatterns: string[]): { included: BackupAsset[]; excluded: BackupAsset[] } {
+  if (!excludePatterns || excludePatterns.length === 0) {
+    return { included: assets, excluded: [] };
+  }
+  
+  const included: BackupAsset[] = [];
+  const excluded: BackupAsset[] = [];
+  
+  for (const asset of assets) {
+    const isExcluded = excludePatterns.some(pattern => matchesExcludePattern(asset.sourcePath, pattern));
+    if (isExcluded) {
+      excluded.push(asset);
+    } else {
+      included.push(asset);
+    }
+  }
+  
+  return { included, excluded };
+}
+
+async function loadExcludePatternsFromFile(filePath: string, required = false): Promise<string[]> {
+  try {
+    const content = await fs.readFile(filePath, "utf8");
+    // Filter out empty lines and comments
+    return content
+      .split("\n")
+      .map(line => line.trim())
+      .filter(line => line && !line.startsWith("#"));
+  } catch (err) {
+    if (required) {
+      throw new Error(`Failed to load exclude file: ${filePath}`, { cause: err });
+    }
+    return [];
+  }
+}
+
+async function loadIgnoreFilesFromWorkspaces(workspaceDirs: string[]): Promise<string[]> {
+  const patterns: string[] = [];
+  const ignoreFiles = [".gitignore", ".openclawignore"];
+  
+  for (const workspaceDir of workspaceDirs) {
+    for (const ignoreFile of ignoreFiles) {
+      const filePath = path.join(workspaceDir, ignoreFile);
+      try {
+        const stats = await fs.stat(filePath);
+        if (stats.isFile()) {
+          const filePatterns = await loadExcludePatternsFromFile(filePath);
+          // Normalize workspace path and add prefix to avoid conflicts
+          const normalizedWorkspace = workspaceDir.replace(/\\/g, "/").replace(/\/+$/, "");
+          for (const pattern of filePatterns) {
+            // Normalize the pattern too
+            const normalizedPattern = pattern.replace(/\\/g, "/").replace(/^\/+/, "");
+            patterns.push(`${normalizedWorkspace}/${normalizedPattern}`);
+          }
+        }
+      } catch {
+        // File doesn't exist, skip
+      }
+    }
+  }
+  
+  return patterns;
+}
+
 export async function backupCreateCommand(
   runtime: RuntimeEnv,
   opts: BackupCreateOptions = {},
@@ -280,6 +372,29 @@ export async function backupCreateCommand(
   const onlyConfig = Boolean(opts.onlyConfig);
   const includeWorkspace = onlyConfig ? false : (opts.includeWorkspace ?? true);
   const plan = await resolveBackupPlanFromDisk({ includeWorkspace, onlyConfig, nowMs });
+
+  // Load exclude patterns
+  let excludePatterns = opts.exclude ?? [];
+  
+  // Load from specified exclude file
+  if (opts.excludeFile) {
+    const filePatterns = await loadExcludePatternsFromFile(opts.excludeFile, true);
+    excludePatterns = [...excludePatterns, ...filePatterns];
+  }
+  
+  // Auto-load .gitignore and .openclawignore from workspace directories
+  const workspacePatterns = await loadIgnoreFilesFromWorkspaces(plan.workspaceDirs);
+  excludePatterns = [...excludePatterns, ...workspacePatterns];
+
+  // Filter excluded assets
+  const { included: filteredAssets, excluded: excludedAssets } = filterExcludedAssets(
+    plan.included,
+    excludePatterns,
+  );
+
+  // Update plan with filtered assets
+  plan.included = filteredAssets;
+
   const outputPath = await resolveOutputPath({
     output: opts.output,
     nowMs,
@@ -310,6 +425,16 @@ export async function backupCreateCommand(
   }
 
   const createdAt = new Date(nowMs).toISOString();
+  
+  // Add excluded assets to skipped list
+  const skippedFromExclude = excludedAssets.map(asset => ({
+    kind: asset.kind,
+    sourcePath: asset.sourcePath,
+    displayPath: asset.displayPath,
+    reason: "excluded",
+    coveredBy: undefined as string | undefined,
+  }));
+  
   const result: BackupCreateResult = {
     createdAt,
     archiveRoot,
@@ -318,8 +443,9 @@ export async function backupCreateCommand(
     includeWorkspace,
     onlyConfig,
     verified: false,
+    excludePatterns,
     assets: plan.included,
-    skipped: plan.skipped,
+    skipped: [...plan.skipped, ...skippedFromExclude],
   };
 
   if (!opts.dryRun) {
@@ -333,6 +459,7 @@ export async function backupCreateCommand(
         archiveRoot,
         includeWorkspace,
         onlyConfig,
+        excludePatterns,
         assets: result.assets,
         skipped: result.skipped,
         stateDir: plan.stateDir,
@@ -342,12 +469,21 @@ export async function backupCreateCommand(
       });
       await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
+      // Filter function to exclude individual entries within archived directories
+      const filterFn = (entryPath: string): boolean => {
+        // Always include manifest
+        if (entryPath === manifestPath) return true;
+        // Check against exclude patterns
+        return !excludePatterns.some(pattern => matchesExcludePattern(entryPath, pattern));
+      };
+
       await tar.c(
         {
           file: tempArchivePath,
           gzip: true,
           portable: true,
           preservePaths: true,
+          filter: filterFn,
           onWriteEntry: (entry) => {
             entry.path = remapArchiveEntryPath({
               entryPath: entry.path,
