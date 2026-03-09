@@ -11,6 +11,7 @@ Docs: https://docs.openclaw.ai
 ### Fixes
 
 - macOS/LaunchAgent install: tighten LaunchAgent directory and plist permissions during install so launchd bootstrap does not fail when the target home path or generated plist inherited group/world-writable modes.
+- CLI/update: surface an EBUSY recovery hint when a running process locks the install directory during npm global update on Windows, and scope detection to the rename syscall to avoid false positives. (#40724) Thanks @ademczuk.
 
 ## 2026.3.8
 
